@@ -35,3 +35,48 @@ def test_safe_export_and_literal_search():
  assert spreadsheet_cell('=HYPERLINK("https://bad.invalid")').startswith("'=")
  assert c.get('/data/404/export.csv').status_code == 404
  assert c.get('/data/2/export.csv?q='+('a'*101)).status_code==422
+
+
+def test_synthetic_catalogue_chart_and_exact_export(monkeypatch, tmp_path):
+ from app import seed_preview, init
+ import core
+ monkeypatch.setattr(core, 'DB_PATH', tmp_path/'fixture.db')
+ init()
+ seed_preview('https://preview.example.test')
+ seed_preview('https://preview.example.test')
+ c=TestClient(app)
+ catalogue=c.get('/?category=Environment').text
+ assert 'Fictional district readings' in catalogue and 'School library sample' not in catalogue
+ assert '1 dataset found' in catalogue
+ assert 'No datasets match' in c.get('/?q=not-here').text
+ detail=c.get('/data/1?field=district&value=Demo%20North')
+ assert detail.status_code==200 and '2 matching records' in detail.text
+ assert 'CC0-1.0' in detail.text and 'A fictional district label.' in detail.text
+ assert 'Demo South' not in detail.text
+ exact=c.get('/data/1/export.csv?field=district&value=Demo%20South')
+ assert 'Demo South,29' in exact.text and 'Demo North' not in exact.text
+ chart=c.get('/data/1/chart?group=district')
+ assert chart.status_code==200 and '<caption>Chart values</caption>' in chart.text
+ assert '<th scope="row">Demo North</th><td>2</td>' in chart.text
+ assert '<th scope="row">Demo South</th><td>1</td>' in chart.text
+ assert c.get('/data/1?field=madeup&value=x').status_code==422
+ assert c.get('/data/1/chart?group=madeup').status_code==422
+ assert c.get('/data/1/chart?q=invisible').status_code==200
+
+
+def test_csv_import_rejects_ambiguous_rows_and_urls(monkeypatch, tmp_path):
+ import pytest
+ import core
+ from app import init
+ monkeypatch.setattr(core, 'DB_PATH', tmp_path/'invalid.db')
+ init()
+ f=tmp_path/'duplicate.csv'
+ f.write_text('district,district\nNorth,South\n')
+ with pytest.raises(ValueError,match='unique'):
+  import_csv(f,'Bad sample','Publisher','https://example.test')
+ f.write_text('district,reading\nNorth,2\nSouth\n')
+ with pytest.raises(ValueError,match='must match'):
+  import_csv(f,'Bad sample','Publisher','https://example.test')
+ with pytest.raises(ValueError,match='HTTP'):
+  import_csv(f,'Bad link','Publisher','https://pretend.test@malicious.invalid')
+ assert 'No datasets have been imported yet.' in TestClient(app).get('/').text

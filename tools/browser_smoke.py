@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import time
+import tempfile
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
@@ -14,7 +15,10 @@ ROOT=Path(__file__).resolve().parents[1]
 
 with socket.socket() as s:
  s.bind(('127.0.0.1',0)); port=s.getsockname()[1]
-process=subprocess.Popen([sys.executable,'-m','uvicorn','app:app','--host','127.0.0.1','--port',str(port),'--log-level','error'],cwd=ROOT,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+scratch=tempfile.TemporaryDirectory()
+env={**os.environ, 'APP_DB':str(Path(scratch.name)/'browser.sqlite3')}
+subprocess.run([sys.executable,'app.py','seed-preview',f'http://127.0.0.1:{port}'],cwd=ROOT,env=env,check=True,stdout=subprocess.DEVNULL)
+process=subprocess.Popen([sys.executable,'-m','uvicorn','app:app','--host','127.0.0.1','--port',str(port),'--log-level','error'],cwd=ROOT,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 try:
  import urllib.request
  for i in range(60):
@@ -75,14 +79,24 @@ try:
   page.wait_for_load_state('networkidle')
   axe_source=(ROOT/'node_modules/axe-core/axe.min.js').read_text()
   a11y=[]
-  for width in (320,1280):
-   a11y_page=browser.new_page(viewport={'width':width,'height':840})
-   a11y_page.goto(f'http://127.0.0.1:{port}/')
-   a11y_page.evaluate(axe_source)
-   ids=a11y_page.evaluate('async () => (await axe.run()).violations.map(v=>v.id)')
-   reflow=a11y_page.evaluate('document.documentElement.scrollWidth <= innerWidth+1')
-   a11y.append({'width':width,'axe_violations':ids,'reflow_ok':reflow})
-   if ids or not reflow:errors.append(f'accessibility smoke failed at {width}px')
+  for width in (320,360,375,390,430,1280):
+   a11y_page=browser.new_page(viewport={'width':width,'height':840},reduced_motion='reduce')
+   for route in ('/','/data/1','/data/1/chart'):
+    a11y_page.goto(f'http://127.0.0.1:{port}{route}')
+    a11y_page.evaluate(axe_source)
+    ids=a11y_page.evaluate('async () => (await axe.run()).violations.map(v=>v.id)')
+    reflow=a11y_page.evaluate('document.documentElement.scrollWidth <= innerWidth+1')
+    a11y.append({'width':width,'route':route,'axe_violations':ids,'reflow_ok':reflow})
+    if ids or not reflow:errors.append(f'accessibility smoke failed at {width}px on {route}: {ids}')
+   if width==320:
+    a11y_page.get_by_role('combobox',name='Group records by').select_option('reading')
+    a11y_page.get_by_role('button',name='Update chart').click()
+    assert a11y_page.get_by_role('rowheader',name='14',exact=True).is_visible()
+    a11y_page.get_by_role('link',name='Back to filtered records').click()
+    a11y_page.get_by_label('Search this dataset').fill('Demo North')
+    a11y_page.get_by_role('button',name='Search',exact=True).click()
+    assert a11y_page.get_by_text('2 matching records;',exact=False).is_visible()
+    assert not a11y_page.get_by_role('cell',name='Demo South',exact=True).count()
    a11y_page.close()
   result={'route':'/','viewport':'375x812','network':'400ms RTT, 400kbps downstream, 4x CPU throttle','first_useful_heading_ms':first,'encoded_transfer_bytes':total,'requests':cold_count,'entry_js_transfer_bytes':cold_js,'warm_heading_ms':warm_heading_ms,'warm_transfer_bytes':received['bytes'],'a11y':a11y,'horizontal_scroll':horizontal,'first_tab_href':focus,'failures':errors}
   print(json.dumps(result,indent=2))
@@ -92,3 +106,5 @@ finally:
  process.terminate()
  try:process.wait(timeout=5)
  except subprocess.TimeoutExpired:process.kill()
+
+ scratch.cleanup()
